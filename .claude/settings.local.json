@@ -7,7 +7,11 @@
       "WebFetch(domain:github.com)",
       "Bash(python3 -m json.tool)",
       "Bash(npx ctx7:*)",
-      "Bash(claude mcp:*)"
+      "Bash(claude mcp:*)",
+      "Bash(pnpm add:*)",
+      "Bash(find /Users/dengzhao/AI/motion-tetris/node_modules/next/dist/docs/ -name *dynamic* -o -name *lazy* -o -name *loading*)",
+      "Bash(pnpm build:*)",
+      "Bash(xargs kill:*)"
     ]
   }
 }
