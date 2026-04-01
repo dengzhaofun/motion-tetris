@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__Claude_Preview__preview_start",
+      "Bash(npx skills:*)",
+      "Bash(gh api:*)",
+      "WebFetch(domain:github.com)",
+      "Bash(python3 -m json.tool)",
+      "Bash(npx ctx7:*)",
+      "Bash(claude mcp:*)"
+    ]
+  }
+}
