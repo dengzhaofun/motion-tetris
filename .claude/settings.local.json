@@ -11,7 +11,11 @@
       "Bash(pnpm add:*)",
       "Bash(find /Users/dengzhao/AI/motion-tetris/node_modules/next/dist/docs/ -name *dynamic* -o -name *lazy* -o -name *loading*)",
       "Bash(pnpm build:*)",
-      "Bash(xargs kill:*)"
+      "Bash(xargs kill:*)",
+      "Bash(kill 82692)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(vercel --version)"
     ]
   }
 }
