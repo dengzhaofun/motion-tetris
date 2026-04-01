@@ -37,9 +37,9 @@ export function TetrisGame() {
 
   // Pose data shared between callback and game loop
   const moveXRef = useRef(0);
-  const softDropRef = useRef(false);
   const lastMoveTimeRef = useRef(0);
   const landmarksRef = useRef<Landmark[]>([]);
+  const handLandmarksRef = useRef<Landmark[][]>([]);
   const gesturesRef = useRef<ActiveGestures | undefined>(undefined);
 
   useEffect(() => {
@@ -51,13 +51,13 @@ export function TetrisGame() {
 
     // Always store for rendering (skeleton shows even on start screen)
     landmarksRef.current = result.landmarks;
+    handLandmarksRef.current = result.handLandmarks;
     gesturesRef.current = result.activeGestures;
     moveXRef.current = result.moveX;
-    softDropRef.current = result.softDrop;
 
     if (!engine || screenRef.current !== 'playing') return;
 
-    // Handle discrete one-shot commands
+    // All commands are discrete one-shot actions
     switch (result.command) {
       case 'rotate_ccw':
         engine.rotateCounterClockwise();
@@ -67,6 +67,12 @@ export function TetrisGame() {
         break;
       case 'hard_drop':
         engine.hardDrop();
+        break;
+      case 'squat_drop':
+        // One squat = drop several rows (like a burst soft-drop)
+        for (let i = 0; i < 4; i++) {
+          if (!engine.moveDown()) break;
+        }
         break;
     }
   }, []);
@@ -195,12 +201,8 @@ export function TetrisGame() {
           }
         }
 
-        // --- Gravity tick (soft drop accelerates) ---
-        const effectiveInterval = softDropRef.current
-          ? Math.min(state.dropInterval, 50)
-          : state.dropInterval;
-
-        if (now - lastTickRef.current >= effectiveInterval) {
+        // --- Gravity tick ---
+        if (now - lastTickRef.current >= state.dropInterval) {
           const result = engine.tick();
           lastTickRef.current = now;
           if (result.gameOver) {
@@ -219,7 +221,8 @@ export function TetrisGame() {
         { render: renderFpsRef.current, mediapipe: mediapipeFpsRef.current },
         elapsed,
         landmarksRef.current.length > 0 ? landmarksRef.current : undefined,
-        gesturesRef.current
+        gesturesRef.current,
+        handLandmarksRef.current.length > 0 ? handLandmarksRef.current : undefined
       );
     }
 
@@ -283,7 +286,6 @@ export function TetrisGame() {
     startTimeRef.current = performance.now();
     lastMoveTimeRef.current = 0;
     moveXRef.current = 0;
-    softDropRef.current = false;
     setScreen('playing');
   }, []);
 
@@ -312,7 +314,7 @@ export function TetrisGame() {
                 MOTION TETRIS
               </h1>
               <p className="text-gray-400 mb-8 font-mono text-sm">
-                Control with your body / 用身体控制方块
+                Full-body motion control / 全身运动操控
               </p>
 
               {loadingMsg && (
@@ -340,12 +342,12 @@ export function TetrisGame() {
               </button>
 
               <div className="mt-8 text-left text-xs font-mono text-gray-500 space-y-0.5">
-                <p className="text-gray-400 mb-1">BODY CONTROLS / 体感操作 (seated OK / 坐姿可用):</p>
-                <p>Lean body L/R = Move / 身体左右移 = 方块移动</p>
-                <p>Tilt head left = Rotate L / 左歪头 = 左旋转</p>
-                <p>Tilt head right = Rotate R / 右歪头 = 右旋转</p>
-                <p>Nod down = Accelerate / 点头 = 加速下落</p>
-                <p>Both hands up = Hard drop / 双手举过头 = 快速下落</p>
+                <p className="text-gray-400 mb-1">BODY CONTROLS / 全身体感操作:</p>
+                <p>Step left/right = Move / 左右跨步 = 方块移动</p>
+                <p>Left arm swing up = Rotate L / 左手上挥 = 左旋转</p>
+                <p>Right arm swing up = Rotate R / 右手上挥 = 右旋转</p>
+                <p>Squat = Accelerate / 下蹲 = 加速下落</p>
+                <p>Double fist = Hard drop / 双手握拳 = 快速下落</p>
                 <p className="text-gray-600 mt-2">Keyboard / 键盘: Arrows + Space + Z + P(pause/暂停)</p>
               </div>
             </div>

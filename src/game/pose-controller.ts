@@ -1,4 +1,8 @@
-import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
+import {
+  FilesetResolver,
+  PoseLandmarker,
+  GestureRecognizer,
+} from '@mediapipe/tasks-vision';
 import type { ActiveGestures, GestureCommand, Landmark, PoseResult } from './types';
 
 interface PoseControllerOptions {
@@ -12,51 +16,33 @@ const LEFT_SHOULDER = 11;
 const RIGHT_SHOULDER = 12;
 const LEFT_WRIST = 15;
 const RIGHT_WRIST = 16;
+const LEFT_HIP = 23;
+const RIGHT_HIP = 24;
 
-// ============================================================
-// EMA smoothing
 // ============================================================
 const EMA_ALPHA = 0.5;
 
-// ============================================================
-// Body lean (L/R movement)
-// ============================================================
-// Dead zone & max as fraction of shoulder width
-const LEAN_DEAD_ZONE = 0.12;  // ignore tiny sway
-const LEAN_MAX = 0.6;         // full-speed lean
+// Body sidestep (L/R movement)
+const STEP_DEAD_ZONE = 0.08;
+const STEP_MAX = 0.25;
+const CENTER_EMA_ALPHA = 0.003;
 
-// Sliding-window calibration: continuously track "center" using slow EMA
-const CENTER_EMA_ALPHA = 0.005; // very slow drift to follow user re-centering
+// Arm swing (rotation)
+const SWING_RAISE = 0.12;
+const SWING_RESET = 0.03;
+const SWING_COOLDOWN = 500;
 
-// ============================================================
-// Head tilt (rotation)
-// ============================================================
-// Shoulder Y difference as fraction of shoulder width
-const TILT_ENTER = 0.12;    // must tilt this much to trigger
-const TILT_EXIT = 0.06;     // must return within this to re-arm
-const TILT_COOLDOWN = 500;  // ms
+// Squat (edge-triggered burst drop)
+const SQUAT_ENTER = 0.06;
+const SQUAT_EXIT = 0.025;
+const SQUAT_COOLDOWN = 600;
 
-// ============================================================
-// Nod (soft drop / accelerate)
-// ============================================================
-// Nose drops below shoulder midpoint Y by this fraction of torso height
-const NOD_THRESHOLD = 0.08;
-
-// ============================================================
-// Hard drop: both wrists above nose
-// ============================================================
-const HARD_DROP_THRESHOLD = 0.15; // fraction of torso height above nose
+// Hard drop — fist via GestureRecognizer
 const HARD_DROP_COOLDOWN = 1200;
-
 // ============================================================
 
 class LandmarkSmoother {
   private smoothed: Landmark[] = [];
-  private alpha: number;
-
-  constructor(alpha: number) {
-    this.alpha = alpha;
-  }
 
   update(raw: Landmark[]): Landmark[] {
     if (this.smoothed.length !== raw.length) {
@@ -66,9 +52,9 @@ class LandmarkSmoother {
     for (let i = 0; i < raw.length; i++) {
       const s = this.smoothed[i];
       const r = raw[i];
-      s.x += this.alpha * (r.x - s.x);
-      s.y += this.alpha * (r.y - s.y);
-      s.z += this.alpha * (r.z - s.z);
+      s.x += EMA_ALPHA * (r.x - s.x);
+      s.y += EMA_ALPHA * (r.y - s.y);
+      s.z += EMA_ALPHA * (r.z - s.z);
       s.visibility = r.visibility;
     }
     return this.smoothed;
@@ -81,27 +67,38 @@ class LandmarkSmoother {
 
 export class PoseController {
   private poseLandmarker: PoseLandmarker | null = null;
+  private gestureRecognizer: GestureRecognizer | null = null;
   private video: HTMLVideoElement;
   private animFrameId = 0;
   private running = false;
 
-  private smoother = new LandmarkSmoother(EMA_ALPHA);
+  private smoother = new LandmarkSmoother();
 
-  // Sliding-window center X (slow EMA of shoulder midpoint)
-  private centerX = -1; // -1 = not yet initialized
+  // Center calibration
+  private centerX = -1;
+  // Squat baseline
+  private baselineShoulderY = -1;
 
-  // Head tilt rotation: edge-triggered with hysteresis
-  private tiltLeftArmed = true;
-  private tiltRightArmed = true;
-  private tiltLeftCooldownEnd = 0;
-  private tiltRightCooldownEnd = 0;
+  // Arm swing edge-trigger
+  private leftSwingArmed = true;
+  private rightSwingArmed = true;
+  private leftSwingCooldownEnd = 0;
+  private rightSwingCooldownEnd = 0;
 
-  // Hard drop
-  private hardDropArmed = true;
+  // Squat edge-trigger
+  private squatArmed = true;
+  private squatCooldownEnd = 0;
+
+  // Fist hard drop
   private lastHardDropTime = 0;
+  private fistDetected = false;
+  private handLandmarksCache: Landmark[][] = [];
 
-  // Nod baseline: nose-to-shoulder distance at rest
-  private noseBaselineY = -1;
+  // Separate timestamp tracker for GestureRecognizer (must be strictly increasing)
+  private lastGestureTimestamp = 0;
+
+  // Frame counter for alternating gesture detection
+  private frameCount = 0;
 
   // FPS
   private frameTimes: number[] = [];
@@ -116,6 +113,7 @@ export class PoseController {
     const vision = await FilesetResolver.forVisionTasks(
       'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm'
     );
+
     this.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
       baseOptions: {
         modelAssetPath:
@@ -128,15 +126,31 @@ export class PoseController {
       minPosePresenceConfidence: 0.5,
       minTrackingConfidence: 0.5,
     });
+
+    this.gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath:
+          'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',
+        delegate: 'GPU',
+      },
+      runningMode: 'VIDEO',
+      numHands: 2,
+      minHandDetectionConfidence: 0.4,
+      minHandPresenceConfidence: 0.4,
+      minTrackingConfidence: 0.4,
+    });
   }
 
   recalibrate(): void {
     this.smoother.reset();
     this.centerX = -1;
-    this.noseBaselineY = -1;
-    this.tiltLeftArmed = true;
-    this.tiltRightArmed = true;
-    this.hardDropArmed = true;
+    this.baselineShoulderY = -1;
+    this.leftSwingArmed = true;
+    this.rightSwingArmed = true;
+    this.squatArmed = true;
+    this.fistDetected = false;
+    this.handLandmarksCache = [];
+    this.lastGestureTimestamp = 0;
   }
 
   start(): void {
@@ -155,20 +169,47 @@ export class PoseController {
   destroy(): void {
     this.stop();
     this.poseLandmarker?.close();
+    this.gestureRecognizer?.close();
     this.poseLandmarker = null;
+    this.gestureRecognizer = null;
   }
 
   private detect = (): void => {
-    if (!this.running || !this.poseLandmarker) return;
+    if (!this.running) return;
     const now = performance.now();
 
     if (this.video.readyState >= 2) {
-      const result = this.poseLandmarker.detectForVideo(this.video, now);
-      if (result.landmarks && result.landmarks.length > 0) {
-        const raw = result.landmarks[0] as Landmark[];
-        const landmarks = this.smoother.update(raw);
+      // --- Pose detection every frame ---
+      let landmarks: Landmark[] = [];
+      if (this.poseLandmarker) {
+        const poseResult = this.poseLandmarker.detectForVideo(this.video, now);
+        if (poseResult.landmarks && poseResult.landmarks.length > 0) {
+          landmarks = this.smoother.update(poseResult.landmarks[0] as Landmark[]);
+        }
+      }
+
+      // --- Gesture recognition every 3rd frame ---
+      if (this.gestureRecognizer && this.frameCount % 3 === 0) {
+        // Ensure strictly increasing timestamp for GestureRecognizer
+        const gestureTs = Math.max(now + 1, this.lastGestureTimestamp + 1);
+        this.lastGestureTimestamp = gestureTs;
+
+        try {
+          const gr = this.gestureRecognizer.recognizeForVideo(this.video, gestureTs);
+          this.fistDetected = this.checkFist(gr.gestures);
+          // Store hand landmarks for rendering
+          this.handLandmarksCache = this.extractHandLandmarks(gr.landmarks);
+        } catch {
+          // Timestamp or detection error — skip this frame
+        }
+      }
+      this.frameCount++;
+
+      if (landmarks.length > 0) {
         this.options.onPoseResult(this.processLandmarks(landmarks, now));
       }
+
+      // FPS
       this.frameTimes.push(now);
       while (this.frameTimes.length > 0 && now - this.frameTimes[0] > 1000) {
         this.frameTimes.shift();
@@ -179,145 +220,146 @@ export class PoseController {
     this.animFrameId = requestAnimationFrame(this.detect);
   };
 
+  /** Check if any hand shows Closed_Fist */
+  private checkFist(
+    gestures: { categoryName: string; score: number }[][] | undefined
+  ): boolean {
+    if (!gestures || gestures.length === 0) return false;
+    for (const handGestures of gestures) {
+      if (
+        handGestures.length > 0 &&
+        handGestures[0].categoryName === 'Closed_Fist' &&
+        handGestures[0].score > 0.5
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Extract hand landmarks into our Landmark format */
+  private extractHandLandmarks(
+    rawHands: { x: number; y: number; z: number }[][] | undefined
+  ): Landmark[][] {
+    if (!rawHands || rawHands.length === 0) return [];
+    return rawHands.map((hand) =>
+      hand.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z, visibility: 1 }))
+    );
+  }
+
   private processLandmarks(lm: Landmark[], now: number): PoseResult {
     const nose = lm[NOSE];
     const lS = lm[LEFT_SHOULDER];
     const rS = lm[RIGHT_SHOULDER];
     const lW = lm[LEFT_WRIST];
     const rW = lm[RIGHT_WRIST];
+    const lH = lm[LEFT_HIP];
+    const rH = lm[RIGHT_HIP];
 
-    // Reference measurements
     const shoulderWidth = Math.abs(lS.x - rS.x);
     const shoulderMidX = (lS.x + rS.x) / 2;
     const shoulderMidY = (lS.y + rS.y) / 2;
-    // Approximate torso height as 1.2 * shoulder width (fallback when hips not visible)
-    const torsoHeight = shoulderWidth * 1.2;
+    const torsoHeight = ((lH.y + rH.y) / 2) - shoulderMidY;
 
-    if (shoulderWidth < 0.04) {
+    if (shoulderWidth < 0.04 || torsoHeight < 0.04) {
       return this.emptyResult(lm, now);
     }
 
     // =========================================================
-    // 1) BODY LEAN → LEFT / RIGHT MOVEMENT
+    // 1) SIDESTEP → L/R MOVEMENT
     // =========================================================
-    // Initialize or slowly update center X
     if (this.centerX < 0) {
       this.centerX = shoulderMidX;
     } else {
       this.centerX += CENTER_EMA_ALPHA * (shoulderMidX - this.centerX);
     }
 
-    const leanRaw = shoulderMidX - this.centerX; // positive = moved right in raw image
-    // In raw front-camera: person moves to THEIR left → body moves RIGHT in image (higher X)
-    // We mirror for display, so positive leanRaw = player leaned LEFT visually.
-    // We want: player leans left → piece moves left → moveX negative
-    // player leans right → piece moves right → moveX positive
-    // So invert: moveX = -leanRaw (normalized)
-
-    const leanNorm = leanRaw / shoulderWidth; // normalize by shoulder width
+    const stepOffset = shoulderMidX - this.centerX;
     let moveX = 0;
-    const absLean = Math.abs(leanNorm);
-    if (absLean > LEAN_DEAD_ZONE) {
-      const sign = leanNorm > 0 ? -1 : 1; // invert for mirror
-      const magnitude = Math.min(absLean - LEAN_DEAD_ZONE, LEAN_MAX - LEAN_DEAD_ZONE);
-      moveX = sign * (magnitude / (LEAN_MAX - LEAN_DEAD_ZONE));
+    const absStep = Math.abs(stepOffset);
+    if (absStep > STEP_DEAD_ZONE) {
+      const sign = stepOffset > 0 ? -1 : 1; // invert for mirror
+      const mag = Math.min(absStep - STEP_DEAD_ZONE, STEP_MAX - STEP_DEAD_ZONE);
+      moveX = sign * (mag / (STEP_MAX - STEP_DEAD_ZONE));
     }
 
     // =========================================================
-    // 2) HEAD TILT → ROTATION
+    // 2) ARM SWING → ROTATION
     // =========================================================
-    // Shoulder Y difference: in raw image, Y increases downward
-    // If left shoulder Y > right shoulder Y → left shoulder is LOWER → head tilts LEFT
-    // In mirrored display this looks like tilting RIGHT from player's view... wait:
-    //
-    // MediaPipe front camera: LEFT_SHOULDER(11) is the person's LEFT shoulder.
-    // Person tilts head to THEIR left → their left shoulder drops → lS.y increases.
-    // In mirrored display, the player sees their left side on screen-left.
-    // So: lS.y > rS.y → player tilting to their left → rotate_ccw (left rotation)
-    //     rS.y > lS.y → player tilting to their right → rotate_cw (right rotation)
-
-    const tiltDiff = (lS.y - rS.y) / shoulderWidth; // positive = left shoulder lower = tilt left
-    const tiltingLeft = tiltDiff > TILT_ENTER;
-    const tiltingRight = tiltDiff < -TILT_ENTER;
-    const tiltNeutralLeft = tiltDiff < TILT_EXIT;
-    const tiltNeutralRight = tiltDiff > -TILT_EXIT;
-
     let command: GestureCommand = 'none';
 
-    // Tilt left → rotate CCW
-    if (tiltingLeft && this.tiltLeftArmed && now > this.tiltLeftCooldownEnd) {
+    const leftRaise = lS.y - lW.y;
+    const rightRaise = rS.y - rW.y;
+    const leftUp = leftRaise > SWING_RAISE * torsoHeight;
+    const rightUp = rightRaise > SWING_RAISE * torsoHeight;
+    const leftDown = leftRaise < SWING_RESET * torsoHeight;
+    const rightDown = rightRaise < SWING_RESET * torsoHeight;
+
+    if (leftUp && this.leftSwingArmed && now > this.leftSwingCooldownEnd) {
       command = 'rotate_ccw';
-      this.tiltLeftArmed = false;
-      this.tiltLeftCooldownEnd = now + TILT_COOLDOWN;
+      this.leftSwingArmed = false;
+      this.leftSwingCooldownEnd = now + SWING_COOLDOWN;
     }
-    if (tiltNeutralLeft) {
-      this.tiltLeftArmed = true;
-    }
+    if (leftDown) this.leftSwingArmed = true;
 
-    // Tilt right → rotate CW
-    if (command === 'none' && tiltingRight && this.tiltRightArmed && now > this.tiltRightCooldownEnd) {
+    if (command === 'none' && rightUp && this.rightSwingArmed && now > this.rightSwingCooldownEnd) {
       command = 'rotate_cw';
-      this.tiltRightArmed = false;
-      this.tiltRightCooldownEnd = now + TILT_COOLDOWN;
+      this.rightSwingArmed = false;
+      this.rightSwingCooldownEnd = now + SWING_COOLDOWN;
     }
-    if (tiltNeutralRight) {
-      this.tiltRightArmed = true;
-    }
+    if (rightDown) this.rightSwingArmed = true;
 
     // =========================================================
-    // 3) NOD → SOFT DROP (accelerate)
+    // 3) SQUAT → EDGE-TRIGGERED BURST DROP
     // =========================================================
-    // Track nose position relative to shoulder midpoint
-    const noseRelY = nose.y - shoulderMidY; // positive = nose below shoulders
-
-    // Initialize baseline (nose is normally slightly above shoulders)
-    if (this.noseBaselineY < 0) {
-      this.noseBaselineY = noseRelY;
+    if (this.baselineShoulderY < 0) {
+      this.baselineShoulderY = shoulderMidY;
     } else {
-      // Slowly adapt baseline
-      this.noseBaselineY += 0.003 * (noseRelY - this.noseBaselineY);
+      const squatAmountRaw = shoulderMidY - this.baselineShoulderY;
+      if (squatAmountRaw < SQUAT_ENTER) {
+        this.baselineShoulderY += 0.002 * (shoulderMidY - this.baselineShoulderY);
+      }
     }
 
-    const nodAmount = (noseRelY - this.noseBaselineY) / torsoHeight;
-    const softDrop = nodAmount > NOD_THRESHOLD;
+    const squatAmount = shoulderMidY - this.baselineShoulderY;
+    const isSquatting = squatAmount > SQUAT_ENTER;
+    const isStanding = squatAmount < SQUAT_EXIT;
+
+    if (isSquatting && this.squatArmed && now > this.squatCooldownEnd && command === 'none') {
+      command = 'squat_drop';
+      this.squatArmed = false;
+      this.squatCooldownEnd = now + SQUAT_COOLDOWN;
+    }
+    if (isStanding) {
+      this.squatArmed = true;
+    }
 
     // =========================================================
-    // 4) HARD DROP → both wrists above nose
+    // 4) FIST → HARD DROP
     // =========================================================
-    const lAboveNose = nose.y - lW.y;
-    const rAboveNose = nose.y - rW.y;
-    const bothUp =
-      lAboveNose > HARD_DROP_THRESHOLD * torsoHeight &&
-      rAboveNose > HARD_DROP_THRESHOLD * torsoHeight;
-
-    if (bothUp && this.hardDropArmed && now - this.lastHardDropTime > HARD_DROP_COOLDOWN) {
+    if (this.fistDetected && now - this.lastHardDropTime > HARD_DROP_COOLDOWN && command === 'none') {
       command = 'hard_drop';
-      this.hardDropArmed = false;
       this.lastHardDropTime = now;
-    }
-    if (!bothUp) {
-      this.hardDropArmed = true;
     }
 
     // =========================================================
     const activeGestures: ActiveGestures = {
-      leftArmRaised: lW.y < lS.y - torsoHeight * 0.1,
-      rightArmRaised: rW.y < rS.y - torsoHeight * 0.1,
-      hardDrop: bothUp,
-      softDrop,
       movingLeft: moveX < -0.05,
       movingRight: moveX > 0.05,
-      tiltLeft: tiltingLeft,
-      tiltRight: tiltingRight,
+      leftSwing: leftUp,
+      rightSwing: rightUp,
+      squatting: isSquatting,
+      fists: this.fistDetected,
+      hardDrop: command === 'hard_drop',
     };
 
     return {
       command,
       moveX,
-      softDrop,
       confidence: nose.visibility ?? 0,
       timestamp: now,
       landmarks: lm,
+      handLandmarks: this.handLandmarksCache,
       activeGestures,
     };
   }
@@ -326,19 +368,18 @@ export class PoseController {
     return {
       command: 'none',
       moveX: 0,
-      softDrop: false,
       confidence: 0,
       timestamp: now,
       landmarks: lm,
+      handLandmarks: this.handLandmarksCache,
       activeGestures: {
-        leftArmRaised: false,
-        rightArmRaised: false,
-        hardDrop: false,
-        softDrop: false,
         movingLeft: false,
         movingRight: false,
-        tiltLeft: false,
-        tiltRight: false,
+        leftSwing: false,
+        rightSwing: false,
+        squatting: false,
+        fists: false,
+        hardDrop: false,
       },
     };
   }

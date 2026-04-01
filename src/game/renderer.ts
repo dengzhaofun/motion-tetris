@@ -34,6 +34,22 @@ const SKELETON_CONNECTIONS: [number, number][] = [
 // Key landmarks to draw as dots
 const KEY_LANDMARKS = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
 
+// Hand skeleton connections (21 landmarks per hand)
+const HAND_CONNECTIONS: [number, number][] = [
+  // Thumb
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  // Index
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  // Middle
+  [0, 9], [9, 10], [10, 11], [11, 12],
+  // Ring
+  [0, 13], [13, 14], [14, 15], [15, 16],
+  // Pinky
+  [0, 17], [17, 18], [18, 19], [19, 20],
+  // Palm
+  [5, 9], [9, 13], [13, 17],
+];
+
 export class GameRenderer {
   private camCtx: CanvasRenderingContext2D;
   private ctx: CanvasRenderingContext2D;
@@ -71,7 +87,8 @@ export class GameRenderer {
     fps: { render: number; mediapipe: number },
     elapsed: number,
     landmarks?: Landmark[],
-    activeGestures?: ActiveGestures
+    activeGestures?: ActiveGestures,
+    handLandmarks?: Landmark[][]
   ): void {
     this.renderCameraFeed();
     const ctx = this.ctx;
@@ -80,6 +97,10 @@ export class GameRenderer {
     // Draw skeleton on top of camera, under the grid
     if (landmarks && landmarks.length > 0) {
       this.renderSkeleton(landmarks, activeGestures);
+    }
+    // Draw hand skeletons (fingers)
+    if (handLandmarks && handLandmarks.length > 0) {
+      this.renderHandSkeletons(handLandmarks, activeGestures);
     }
 
     this.renderGridBackground();
@@ -130,15 +151,26 @@ export class GameRenderer {
       const b = landmarks[j];
       if ((a.visibility ?? 0) < 0.3 || (b.visibility ?? 0) < 0.3) continue;
 
-      // Color based on body part
+      // Color based on body part and active gestures
       let color = 'rgba(0, 255, 200, 0.7)'; // default teal
-      // Highlight arms if raised
       if (gestures) {
+        // Left arm glows yellow on swing
         if ((i === 11 && j === 13) || (i === 13 && j === 15)) {
-          color = gestures.leftArmRaised ? 'rgba(255, 255, 0, 0.9)' : 'rgba(0, 255, 200, 0.7)';
+          color = gestures.leftSwing ? 'rgba(255, 255, 0, 0.9)' : 'rgba(0, 255, 200, 0.7)';
         }
+        // Right arm glows yellow on swing
         if ((i === 12 && j === 14) || (i === 14 && j === 16)) {
-          color = gestures.rightArmRaised ? 'rgba(255, 255, 0, 0.9)' : 'rgba(0, 255, 200, 0.7)';
+          color = gestures.rightSwing ? 'rgba(255, 255, 0, 0.9)' : 'rgba(0, 255, 200, 0.7)';
+        }
+        // Legs glow orange on squat
+        if ((i === 23 && j === 25) || (i === 25 && j === 27) || (i === 24 && j === 26) || (i === 26 && j === 28)) {
+          color = gestures.squatting ? 'rgba(255, 170, 0, 0.9)' : 'rgba(0, 255, 200, 0.7)';
+        }
+        // Torso glows cyan when stepping
+        if ((i === 11 && j === 12) || (i === 23 && j === 24)) {
+          if (gestures.movingLeft || gestures.movingRight) {
+            color = 'rgba(0, 255, 255, 0.9)';
+          }
         }
       }
 
@@ -163,19 +195,24 @@ export class GameRenderer {
       let dotSize = 5;
 
       if (gestures) {
-        // Wrists glow when actively triggering
-        if (idx === 15 && gestures.leftArmRaised) {
+        // Wrists glow yellow on arm swing
+        if (idx === 15 && gestures.leftSwing) {
           dotColor = '#FFFF00';
           dotSize = 8;
         }
-        if (idx === 16 && gestures.rightArmRaised) {
+        if (idx === 16 && gestures.rightSwing) {
           dotColor = '#FFFF00';
           dotSize = 8;
         }
-        // Both wrists glow for hard drop
-        if ((idx === 15 || idx === 16) && gestures.hardDrop) {
+        // Both wrists glow red for fist/hard drop
+        if ((idx === 15 || idx === 16) && (gestures.fists || gestures.hardDrop)) {
           dotColor = '#FF4444';
           dotSize = 10;
+        }
+        // Shoulders glow orange on squat
+        if ((idx === 11 || idx === 12) && gestures.squatting) {
+          dotColor = '#FFAA00';
+          dotSize = 8;
         }
       }
 
@@ -195,6 +232,40 @@ export class GameRenderer {
     }
   }
 
+  private renderHandSkeletons(hands: Landmark[][], gestures?: ActiveGestures): void {
+    const ctx = this.ctx;
+    const w = this.width;
+    const h = this.height;
+    const lx = (pt: Landmark) => (1 - pt.x) * w; // mirror X
+    const ly = (pt: Landmark) => pt.y * h;
+    const isFist = gestures?.fists;
+
+    for (const hand of hands) {
+      if (hand.length < 21) continue;
+
+      // Draw connections
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = isFist ? 'rgba(255, 68, 68, 0.9)' : 'rgba(255, 200, 0, 0.7)';
+      for (const [i, j] of HAND_CONNECTIONS) {
+        if (i >= hand.length || j >= hand.length) continue;
+        ctx.beginPath();
+        ctx.moveTo(lx(hand[i]), ly(hand[i]));
+        ctx.lineTo(lx(hand[j]), ly(hand[j]));
+        ctx.stroke();
+      }
+
+      // Draw finger-tip dots (indices 4, 8, 12, 16, 20)
+      const tipColor = isFist ? '#FF4444' : '#FFD700';
+      for (const idx of [0, 4, 8, 12, 16, 20]) {
+        if (idx >= hand.length) continue;
+        ctx.fillStyle = tipColor;
+        ctx.beginPath();
+        ctx.arc(lx(hand[idx]), ly(hand[idx]), isFist ? 5 : 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
   private renderGestureIndicator(gestures: ActiveGestures): void {
     const ctx = this.ctx;
     const cx = this.width / 2;
@@ -203,23 +274,23 @@ export class GameRenderer {
     let label = '';
     let color = '#FFFFFF';
 
-    if (gestures.hardDrop) {
+    if (gestures.hardDrop || gestures.fists) {
       label = 'HARD DROP! / 快速下落!';
       color = '#FF4444';
-    } else if (gestures.softDrop) {
-      label = 'ACCELERATE / 加速下落';
+    } else if (gestures.squatting) {
+      label = 'SQUAT! ACCELERATE / 下蹲加速!';
       color = '#FFAA00';
-    } else if (gestures.tiltLeft) {
-      label = 'ROTATE LEFT / 左旋转';
+    } else if (gestures.leftSwing) {
+      label = 'LEFT SWING / 左手挥动 - 左旋转';
       color = '#FFFF00';
-    } else if (gestures.tiltRight) {
-      label = 'ROTATE RIGHT / 右旋转';
+    } else if (gestures.rightSwing) {
+      label = 'RIGHT SWING / 右手挥动 - 右旋转';
       color = '#FFFF00';
     } else if (gestures.movingLeft) {
-      label = 'MOVE LEFT / 左移';
+      label = 'STEP LEFT / 左跨步';
       color = '#00FFFF';
     } else if (gestures.movingRight) {
-      label = 'MOVE RIGHT / 右移';
+      label = 'STEP RIGHT / 右跨步';
       color = '#00FFFF';
     }
 
@@ -456,11 +527,11 @@ export class GameRenderer {
     ctx.fillText('BODY CONTROLS / 体感操作', px + 12, py + 10);
 
     const items = [
-      { en: 'LEAN L/R', zh: '身体左右移', label: 'MOVE/移动', active: gestures?.movingLeft || gestures?.movingRight },
-      { en: 'TILT HEAD L', zh: '左歪头', label: 'ROT_L/左转', active: gestures?.tiltLeft },
-      { en: 'TILT HEAD R', zh: '右歪头', label: 'ROT_R/右转', active: gestures?.tiltRight },
-      { en: 'NOD DOWN', zh: '点头', label: 'FAST/加速', active: gestures?.softDrop },
-      { en: 'HANDS UP', zh: '双手举高', label: 'DROP/下落', active: gestures?.hardDrop },
+      { en: 'STEP L/R', zh: '左右跨步', label: 'MOVE/移动', active: gestures?.movingLeft || gestures?.movingRight },
+      { en: 'L-ARM SWING', zh: '左手上挥', label: 'ROT_L/左转', active: gestures?.leftSwing },
+      { en: 'R-ARM SWING', zh: '右手上挥', label: 'ROT_R/右转', active: gestures?.rightSwing },
+      { en: 'SQUAT', zh: '下蹲', label: 'FAST/加速', active: gestures?.squatting },
+      { en: 'DOUBLE FIST', zh: '双手握拳', label: 'DROP/下落', active: gestures?.fists || gestures?.hardDrop },
     ];
 
     items.forEach((item, i) => {
