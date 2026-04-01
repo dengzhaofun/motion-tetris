@@ -4,13 +4,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { TetrisEngine } from '@/game/tetris-engine';
 import { GameRenderer } from '@/game/renderer';
 import { PoseController } from '@/game/pose-controller';
-import type { Landmark, PoseResult } from '@/game/types';
+import type { ActiveGestures, Landmark, PoseResult } from '@/game/types';
 
 type Screen = 'start' | 'playing' | 'paused' | 'gameover';
 
-// Lean-to-movement speed mapping
-const MOVE_INTERVAL_MIN = 80;   // ms at max lean
-const MOVE_INTERVAL_MAX = 300;  // ms at edge of dead zone
+// Movement speed mapping: moveX magnitude → repeat interval (ms)
+const MOVE_INTERVAL_MIN = 70;  // fastest repeat at max hand extension
+const MOVE_INTERVAL_MAX = 280; // slowest repeat at edge of dead zone
 
 export function TetrisGame() {
   const [screen, setScreen] = useState<Screen>('start');
@@ -35,16 +35,12 @@ export function TetrisGame() {
   const renderFrameTimes = useRef<number[]>([]);
   const screenRef = useRef<Screen>('start');
 
-  // Lean movement state
+  // Pose data shared between callback and game loop
+  const moveXRef = useRef(0);
+  const softDropRef = useRef(false);
   const lastMoveTimeRef = useRef(0);
-  const currentLeanRef = useRef(0);
-
-  // Store latest landmarks + gestures for rendering
   const landmarksRef = useRef<Landmark[]>([]);
-  const gesturesRef = useRef<PoseResult['activeGestures'] | undefined>(undefined);
-
-  // Soft drop state
-  const softDropActiveRef = useRef(false);
+  const gesturesRef = useRef<ActiveGestures | undefined>(undefined);
 
   useEffect(() => {
     screenRef.current = screen;
@@ -52,32 +48,27 @@ export function TetrisGame() {
 
   const handlePoseResult = useCallback((result: PoseResult) => {
     const engine = engineRef.current;
-    if (!engine) return;
 
-    // Always store landmarks for skeleton rendering
+    // Always store for rendering (skeleton shows even on start screen)
     landmarksRef.current = result.landmarks;
     gesturesRef.current = result.activeGestures;
+    moveXRef.current = result.moveX;
+    softDropRef.current = result.softDrop;
 
-    if (screenRef.current !== 'playing') return;
+    if (!engine || screenRef.current !== 'playing') return;
 
-    // Store lean for the game loop to process movement at intervals
-    currentLeanRef.current = result.leanX;
-
-    // Handle discrete commands
+    // Handle discrete one-shot commands
     switch (result.command) {
-      case 'rotate_left':
+      case 'rotate_ccw':
         engine.rotateCounterClockwise();
         break;
-      case 'rotate_right':
+      case 'rotate_cw':
         engine.rotateClockwise();
         break;
       case 'hard_drop':
         engine.hardDrop();
         break;
     }
-
-    // Track soft drop state
-    softDropActiveRef.current = result.command === 'soft_drop';
   }, []);
 
   const handleFpsUpdate = useCallback((fps: number) => {
@@ -179,7 +170,7 @@ export function TetrisGame() {
       const renderer = rendererRef.current;
       if (!engine || !renderer) return;
 
-      // Track render FPS
+      // Render FPS tracking
       renderFrameTimes.current.push(now);
       while (renderFrameTimes.current.length > 0 && now - renderFrameTimes.current[0] > 1000) {
         renderFrameTimes.current.shift();
@@ -189,33 +180,29 @@ export function TetrisGame() {
       const state = engine.getState();
 
       if (state.gameStatus === 'playing') {
-        // --- Lean-based horizontal movement ---
-        const lean = currentLeanRef.current;
-        if (Math.abs(lean) > 0.01) {
-          // Calculate move interval based on lean magnitude
-          const t = Math.min(Math.abs(lean), 1);
-          const moveInterval = MOVE_INTERVAL_MAX - t * (MOVE_INTERVAL_MAX - MOVE_INTERVAL_MIN);
-
-          if (now - lastMoveTimeRef.current >= moveInterval) {
-            // Camera is mirrored, so lean direction is inverted
-            if (lean > 0) {
-              engine.moveLeft();
-            } else {
+        // --- Horizontal movement from pose (velocity-based) ---
+        const mx = moveXRef.current;
+        if (Math.abs(mx) > 0.01) {
+          const t = Math.min(Math.abs(mx), 1);
+          const interval = MOVE_INTERVAL_MAX - t * (MOVE_INTERVAL_MAX - MOVE_INTERVAL_MIN);
+          if (now - lastMoveTimeRef.current >= interval) {
+            if (mx > 0) {
               engine.moveRight();
+            } else {
+              engine.moveLeft();
             }
             lastMoveTimeRef.current = now;
           }
         }
 
-        // --- Soft drop: reduce tick interval ---
-        const effectiveInterval = softDropActiveRef.current
-          ? Math.min(state.dropInterval, 60)
+        // --- Gravity tick (soft drop accelerates) ---
+        const effectiveInterval = softDropRef.current
+          ? Math.min(state.dropInterval, 50)
           : state.dropInterval;
 
         if (now - lastTickRef.current >= effectiveInterval) {
           const result = engine.tick();
           lastTickRef.current = now;
-
           if (result.gameOver) {
             setFinalScore(engine.getState().score);
             setScreen('gameover');
@@ -223,7 +210,7 @@ export function TetrisGame() {
         }
       }
 
-      // Render with skeleton data
+      // Render
       const elapsed = state.gameStatus === 'playing' ? now - startTimeRef.current : 0;
       const ghostRow = engine.getGhostPieceRow();
       renderer.renderFrame(
@@ -242,71 +229,47 @@ export function TetrisGame() {
     };
   }, []);
 
-  // Handle resize
+  // Resize handler
   useEffect(() => {
     function handleResize() {
-      const cameraCanvas = cameraCanvasRef.current;
-      const gameCanvas = gameCanvasRef.current;
-      if (!cameraCanvas || !gameCanvas) return;
-
+      const cc = cameraCanvasRef.current;
+      const gc = gameCanvasRef.current;
+      if (!cc || !gc) return;
       const w = window.innerWidth;
       const h = window.innerHeight;
-      cameraCanvas.width = w;
-      cameraCanvas.height = h;
-      gameCanvas.width = w;
-      gameCanvas.height = h;
+      cc.width = w;
+      cc.height = h;
+      gc.width = w;
+      gc.height = h;
       rendererRef.current?.resize(w, h);
     }
-
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  // Keyboard controls
+  // Keyboard fallback
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       const engine = engineRef.current;
       if (!engine) return;
-
-      const state = engine.getState();
+      const s = engine.getState();
 
       if (e.key === 'p' || e.key === 'P') {
-        if (state.gameStatus === 'playing') {
-          engine.pauseGame();
-          setScreen('paused');
-        } else if (state.gameStatus === 'paused') {
-          engine.resumeGame();
-          setScreen('playing');
-        }
+        if (s.gameStatus === 'playing') { engine.pauseGame(); setScreen('paused'); }
+        else if (s.gameStatus === 'paused') { engine.resumeGame(); setScreen('playing'); }
         return;
       }
-
-      if (state.gameStatus !== 'playing') return;
+      if (s.gameStatus !== 'playing') return;
 
       switch (e.key) {
-        case 'ArrowLeft':
-          engine.moveLeft();
-          break;
-        case 'ArrowRight':
-          engine.moveRight();
-          break;
-        case 'ArrowDown':
-          engine.moveDown();
-          break;
-        case 'ArrowUp':
-          engine.rotateClockwise();
-          break;
-        case ' ':
-          e.preventDefault();
-          engine.hardDrop();
-          break;
-        case 'z':
-        case 'Z':
-          engine.rotateCounterClockwise();
-          break;
+        case 'ArrowLeft': engine.moveLeft(); break;
+        case 'ArrowRight': engine.moveRight(); break;
+        case 'ArrowDown': engine.moveDown(); break;
+        case 'ArrowUp': engine.rotateClockwise(); break;
+        case ' ': e.preventDefault(); engine.hardDrop(); break;
+        case 'z': case 'Z': engine.rotateCounterClockwise(); break;
       }
     }
-
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
@@ -319,7 +282,8 @@ export function TetrisGame() {
     lastTickRef.current = performance.now();
     startTimeRef.current = performance.now();
     lastMoveTimeRef.current = 0;
-    softDropActiveRef.current = false;
+    moveXRef.current = 0;
+    softDropRef.current = false;
     setScreen('playing');
   }, []);
 
@@ -333,31 +297,11 @@ export function TetrisGame() {
     setScreen('playing');
   }, []);
 
-  const restartGame = useCallback(() => {
-    startGame();
-  }, [startGame]);
-
   return (
     <div ref={containerRef} className="relative w-screen h-screen overflow-hidden bg-black">
-      <video
-        ref={videoRef}
-        className="hidden"
-        autoPlay
-        playsInline
-        muted
-      />
-
-      <canvas
-        ref={cameraCanvasRef}
-        className="absolute inset-0 w-full h-full"
-        style={{ zIndex: 0 }}
-      />
-
-      <canvas
-        ref={gameCanvasRef}
-        className="absolute inset-0 w-full h-full"
-        style={{ zIndex: 1 }}
-      />
+      <video ref={videoRef} className="hidden" autoPlay playsInline muted />
+      <canvas ref={cameraCanvasRef} className="absolute inset-0 w-full h-full" style={{ zIndex: 0 }} />
+      <canvas ref={gameCanvasRef} className="absolute inset-0 w-full h-full" style={{ zIndex: 1 }} />
 
       <div className="absolute inset-0" style={{ zIndex: 2 }}>
         {/* Start Screen */}
@@ -368,13 +312,11 @@ export function TetrisGame() {
                 MOTION TETRIS
               </h1>
               <p className="text-gray-400 mb-8 font-mono text-sm">
-                Control with your body movements
+                Control with your body / 用身体控制方块
               </p>
 
               {loadingMsg && (
-                <p className="text-yellow-400 mb-4 font-mono text-xs animate-pulse">
-                  {loadingMsg}
-                </p>
+                <p className="text-yellow-400 mb-4 font-mono text-xs animate-pulse">{loadingMsg}</p>
               )}
 
               <div className="flex gap-2 justify-center mb-6">
@@ -397,43 +339,33 @@ export function TetrisGame() {
                 START GAME
               </button>
 
-              <div className="mt-8 text-left text-xs font-mono text-gray-500 space-y-1">
-                <p className="text-gray-400 mb-1">BODY CONTROLS (seated OK):</p>
-                <p>Lean left/right = Move piece</p>
-                <p>Raise left hand = Rotate left</p>
-                <p>Raise right hand = Rotate right</p>
-                <p>Both hands above head = Hard drop</p>
-                <p>Both hands push down = Accelerate</p>
-                <p className="text-gray-600 mt-2">Keyboard: Arrows + Space + Z + P(pause)</p>
+              <div className="mt-8 text-left text-xs font-mono text-gray-500 space-y-0.5">
+                <p className="text-gray-400 mb-1">BODY CONTROLS / 体感操作 (seated OK / 坐姿可用):</p>
+                <p>Lean body L/R = Move / 身体左右移 = 方块移动</p>
+                <p>Tilt head left = Rotate L / 左歪头 = 左旋转</p>
+                <p>Tilt head right = Rotate R / 右歪头 = 右旋转</p>
+                <p>Nod down = Accelerate / 点头 = 加速下落</p>
+                <p>Both hands up = Hard drop / 双手举过头 = 快速下落</p>
+                <p className="text-gray-600 mt-2">Keyboard / 键盘: Arrows + Space + Z + P(pause/暂停)</p>
               </div>
             </div>
           </div>
         )}
 
-        {/* Paused Screen */}
+        {/* Paused */}
         {screen === 'paused' && (
           <div className="flex flex-col items-center justify-center h-full">
             <div className="bg-black/80 rounded-2xl p-10 text-center backdrop-blur-sm border border-white/10">
               <h2 className="text-4xl font-bold text-yellow-400 mb-6 font-mono">PAUSED</h2>
               <div className="flex gap-4">
-                <button
-                  onClick={resumeGame}
-                  className="px-8 py-3 bg-cyan-500 hover:bg-cyan-400 text-black font-bold font-mono rounded-lg transition-colors"
-                >
-                  RESUME
-                </button>
-                <button
-                  onClick={restartGame}
-                  className="px-8 py-3 bg-gray-700 hover:bg-gray-600 text-white font-bold font-mono rounded-lg transition-colors"
-                >
-                  RESTART
-                </button>
+                <button onClick={resumeGame} className="px-8 py-3 bg-cyan-500 hover:bg-cyan-400 text-black font-bold font-mono rounded-lg transition-colors">RESUME</button>
+                <button onClick={startGame} className="px-8 py-3 bg-gray-700 hover:bg-gray-600 text-white font-bold font-mono rounded-lg transition-colors">RESTART</button>
               </div>
             </div>
           </div>
         )}
 
-        {/* Game Over Screen */}
+        {/* Game Over */}
         {screen === 'gameover' && (
           <div className="flex flex-col items-center justify-center h-full">
             <div className="bg-black/80 rounded-2xl p-10 text-center backdrop-blur-sm border border-white/10">
@@ -441,17 +373,12 @@ export function TetrisGame() {
               <p className="text-2xl text-white font-mono mb-6">
                 SCORE: <span className="text-cyan-400">{finalScore}</span>
               </p>
-              <button
-                onClick={restartGame}
-                className="px-10 py-4 bg-cyan-500 hover:bg-cyan-400 text-black font-bold font-mono text-xl rounded-lg transition-colors"
-              >
-                PLAY AGAIN
-              </button>
+              <button onClick={startGame} className="px-10 py-4 bg-cyan-500 hover:bg-cyan-400 text-black font-bold font-mono text-xl rounded-lg transition-colors">PLAY AGAIN</button>
             </div>
           </div>
         )}
 
-        {/* Fallback Controls (during gameplay) */}
+        {/* In-game controls */}
         {screen === 'playing' && (
           <>
             <button
@@ -462,24 +389,9 @@ export function TetrisGame() {
             </button>
 
             <div className="absolute bottom-6 left-1/2 -translate-x-1/2 flex gap-4">
-              <button
-                onPointerDown={() => engineRef.current?.rotateCounterClockwise()}
-                className="px-6 py-3 bg-black/60 hover:bg-black/80 text-white font-mono text-sm rounded-lg border border-white/20 active:bg-white/20 transition-colors select-none"
-              >
-                (ROT_L)
-              </button>
-              <button
-                onPointerDown={() => engineRef.current?.hardDrop()}
-                className="px-6 py-3 bg-black/60 hover:bg-black/80 text-white font-mono text-sm rounded-lg border border-white/20 active:bg-white/20 transition-colors select-none"
-              >
-                (DROP)
-              </button>
-              <button
-                onPointerDown={() => engineRef.current?.rotateClockwise()}
-                className="px-6 py-3 bg-black/60 hover:bg-black/80 text-white font-mono text-sm rounded-lg border border-white/20 active:bg-white/20 transition-colors select-none"
-              >
-                (ROT_R)
-              </button>
+              <button onPointerDown={() => engineRef.current?.rotateCounterClockwise()} className="px-6 py-3 bg-black/60 hover:bg-black/80 text-white font-mono text-sm rounded-lg border border-white/20 active:bg-white/20 transition-colors select-none">(ROT_L)</button>
+              <button onPointerDown={() => engineRef.current?.hardDrop()} className="px-6 py-3 bg-black/60 hover:bg-black/80 text-white font-mono text-sm rounded-lg border border-white/20 active:bg-white/20 transition-colors select-none">(DROP)</button>
+              <button onPointerDown={() => engineRef.current?.rotateClockwise()} className="px-6 py-3 bg-black/60 hover:bg-black/80 text-white font-mono text-sm rounded-lg border border-white/20 active:bg-white/20 transition-colors select-none">(ROT_R)</button>
             </div>
           </>
         )}

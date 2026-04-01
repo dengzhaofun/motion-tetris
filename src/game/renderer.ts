@@ -1,4 +1,4 @@
-import type { ActivePiece, Board, GameState, Landmark, PieceType } from './types';
+import type { ActiveGestures, ActivePiece, Board, GameState, Landmark, PieceType } from './types';
 import { COLS, ROWS, PIECE_DEFINITIONS } from './pieces';
 
 interface RendererConfig {
@@ -13,14 +13,6 @@ interface GridLayout {
   gridY: number;
   gridW: number;
   gridH: number;
-}
-
-interface ActiveGestures {
-  leftArmRaised: boolean;
-  rightArmRaised: boolean;
-  hardDrop: boolean;
-  softDrop: boolean;
-  leanDirection: 'left' | 'right' | 'center';
 }
 
 // MediaPipe pose skeleton connections (pairs of landmark indices)
@@ -208,24 +200,26 @@ export class GameRenderer {
     const cx = this.width / 2;
     const topY = 60;
 
-    // Show active gesture as a floating label
     let label = '';
     let color = '#FFFFFF';
 
     if (gestures.hardDrop) {
-      label = 'HARD DROP!';
+      label = 'HARD DROP! / 快速下落!';
       color = '#FF4444';
     } else if (gestures.softDrop) {
-      label = 'SOFT DROP';
+      label = 'ACCELERATE / 加速下落';
       color = '#FFAA00';
-    } else if (gestures.leftArmRaised) {
-      label = 'ROTATE LEFT';
+    } else if (gestures.tiltLeft) {
+      label = 'ROTATE LEFT / 左旋转';
       color = '#FFFF00';
-    } else if (gestures.rightArmRaised) {
-      label = 'ROTATE RIGHT';
+    } else if (gestures.tiltRight) {
+      label = 'ROTATE RIGHT / 右旋转';
       color = '#FFFF00';
-    } else if (gestures.leanDirection !== 'center') {
-      label = gestures.leanDirection === 'left' ? 'MOVE LEFT' : 'MOVE RIGHT';
+    } else if (gestures.movingLeft) {
+      label = 'MOVE LEFT / 左移';
+      color = '#00FFFF';
+    } else if (gestures.movingRight) {
+      label = 'MOVE RIGHT / 右移';
       color = '#00FFFF';
     }
 
@@ -455,28 +449,30 @@ export class GameRenderer {
   private renderControlsLegend(gestures?: ActiveGestures): void {
     const ctx = this.ctx;
     const px = 16;
-    const py = this.height - 160;
-    this.renderPanel(px, py, 220, 140);
+    const py = this.height - 200;
+    this.renderPanel(px, py, 240, 180);
 
     this.setTextStyle(11, '#FFD700');
-    ctx.fillText('BODY CONTROLS', px + 12, py + 10);
-    this.setTextStyle(10, '#CCCCCC');
+    ctx.fillText('BODY CONTROLS / 体感操作', px + 12, py + 10);
 
     const items = [
-      { text: 'LEAN L/R    MOVE', active: gestures?.leanDirection !== 'center' },
-      { text: 'L-HAND UP   ROT_L', active: gestures?.leftArmRaised },
-      { text: 'R-HAND UP   ROT_R', active: gestures?.rightArmRaised },
-      { text: 'BOTH UP     DROP', active: gestures?.hardDrop },
-      { text: 'BOTH DOWN   FAST', active: gestures?.softDrop },
+      { en: 'LEAN L/R', zh: '身体左右移', label: 'MOVE/移动', active: gestures?.movingLeft || gestures?.movingRight },
+      { en: 'TILT HEAD L', zh: '左歪头', label: 'ROT_L/左转', active: gestures?.tiltLeft },
+      { en: 'TILT HEAD R', zh: '右歪头', label: 'ROT_R/右转', active: gestures?.tiltRight },
+      { en: 'NOD DOWN', zh: '点头', label: 'FAST/加速', active: gestures?.softDrop },
+      { en: 'HANDS UP', zh: '双手举高', label: 'DROP/下落', active: gestures?.hardDrop },
     ];
 
     items.forEach((item, i) => {
+      const y = py + 32 + i * 28;
       if (item.active) {
         this.setTextStyle(10, '#FFFF00');
       } else {
         this.setTextStyle(10, '#888888');
       }
-      ctx.fillText(item.text, px + 12, py + 30 + i * 18);
+      ctx.fillText(`${item.en}  ${item.label}`, px + 12, y);
+      this.setTextStyle(8, item.active ? '#CCCC00' : '#555555');
+      ctx.fillText(item.zh, px + 12, y + 12);
     });
 
     this.resetShadow();

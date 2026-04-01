@@ -33,7 +33,7 @@ export interface TickResult {
   gameOver: boolean;
 }
 
-export type GestureCommand = 'rotate_left' | 'rotate_right' | 'hard_drop' | 'soft_drop' | 'none';
+export type GestureCommand = 'rotate_cw' | 'rotate_ccw' | 'hard_drop' | 'none';
 
 export interface Landmark {
   x: number;
@@ -44,18 +44,26 @@ export interface Landmark {
 
 export interface PoseResult {
   command: GestureCommand;
-  /** Lean direction: negative = lean left, positive = lean right, 0 = center. Range roughly -1 to 1 */
-  leanX: number;
+  /**
+   * Horizontal movement: -1 (full left) to +1 (full right), 0 = no movement.
+   * Already mirrored to match displayed camera view.
+   */
+  moveX: number;
+  /** Whether soft drop (accelerate via nod) is active */
+  softDrop: boolean;
   confidence: number;
   timestamp: number;
-  /** Raw landmarks for skeleton visualization */
   landmarks: Landmark[];
-  /** Which gestures are currently active (for visual feedback) */
-  activeGestures: {
-    leftArmRaised: boolean;
-    rightArmRaised: boolean;
-    hardDrop: boolean;
-    softDrop: boolean;
-    leanDirection: 'left' | 'right' | 'center';
-  };
+  activeGestures: ActiveGestures;
+}
+
+export interface ActiveGestures {
+  leftArmRaised: boolean;
+  rightArmRaised: boolean;
+  hardDrop: boolean;
+  softDrop: boolean;
+  movingLeft: boolean;
+  movingRight: boolean;
+  tiltLeft: boolean;
+  tiltRight: boolean;
 }
